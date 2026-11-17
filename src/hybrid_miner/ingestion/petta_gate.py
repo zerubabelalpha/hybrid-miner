@@ -415,6 +415,7 @@ _METADATA_HEADS = frozenset(
         "RuleCatalogPredicate",
         "RuleProvisionalPredicate",
         "RuleLiteralPolarity",
+        "AtomStatus",
     )
 )
 _EVIDENCE_HEADS = _METADATA_HEADS - {
@@ -425,6 +426,7 @@ _EVIDENCE_HEADS = _METADATA_HEADS - {
     "RuleVariable",
     "RuleCatalogPredicate",
     "RuleProvisionalPredicate",
+    "AtomStatus",
 }
 
 

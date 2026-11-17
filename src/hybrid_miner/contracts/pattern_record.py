@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-SemanticLevel = Literal["surface", "extracted", "derived", "invented"]
+SemanticLevel = Literal["surface", "extracted", "derived", "mixed", "invented"]
 TypeConstraint = str | tuple[str, ...]
 
 
@@ -53,6 +53,7 @@ class PatternProvenance(_ContractModel):
     reasoner_version: str | None = None
     model_version: str | None = None
     experiment_version: str | None = None
+    semantic_mode: Literal["S1", "S2", "S3"] = "S1"
 
     @field_validator("corpus_id", "parser_version")
     @classmethod
@@ -99,7 +100,7 @@ def _validate_json_value(value: Any, context: str) -> Any:
 class PatternRecord(_ContractModel):
     """Storage-neutral canonical record for an extracted or mined pattern."""
 
-    contract_version: Literal["pattern-record-v1"]
+    contract_version: Literal["pattern-record-v1", "pattern-record-v2"]
     id: str
     canonical_term: str
     interface_variables: tuple[str, ...]
@@ -122,6 +123,9 @@ class PatternRecord(_ContractModel):
     causal_statistics: dict[str, float] | None = None
     runtime_cost: float | None = None
     status: str
+    # pattern-record-v2 additions (defaulted for v1 backward compatibility)
+    atom_status_profile: dict[str, Any] = Field(default_factory=dict)
+    derivation_ids: tuple[str, ...] = ()
 
     @field_validator("id", "canonical_term", "status")
     @classmethod
@@ -147,6 +151,7 @@ class PatternRecord(_ContractModel):
         "ontology_groundings",
         "semantic_consequences",
         "generator_history",
+        "derivation_ids",
     )
     @classmethod
     def validate_unique_text_tuple(
@@ -233,6 +238,7 @@ class PatternRecord(_ContractModel):
         "cheap_endpoint",
         "expensive_endpoint",
         "expensive_trace",
+        "atom_status_profile",
     )
     @classmethod
     def validate_json_payload(cls, value: Any, info: Any) -> Any:
@@ -327,5 +333,58 @@ def validate_extraction_pattern_record(record: PatternRecord) -> PatternRecord:
     if violations:
         raise PatternRecordError(
             "Extraction-stage PatternRecord violations: " + "; ".join(violations)
+        )
+    return record
+
+
+def validate_derivation_pattern_record(record: PatternRecord) -> PatternRecord:
+    """Validate a pattern-record-v2 produced by S2/S3 semantic construction.
+
+    Allows derived, mixed, and invented semantic levels, plus
+    semantic_consequences and derivation_or_definition.  Requires
+    atom_status_profile and derivation_ids for non-extracted records.
+    """
+
+    violations: list[str] = []
+    if record.semantic_level not in {"extracted", "derived", "mixed", "invented"}:
+        violations.append(
+            "semantic_level must be extracted, derived, mixed, or invented"
+        )
+    if not record.generator_history:
+        violations.append("generator_history is required for mined records")
+    if record.provenance.miner_version is None:
+        violations.append("miner_version is required for mined records")
+    if not record.cheap_features:
+        violations.append("cheap_features are required for mined records")
+    if record.semantic_level in {"derived", "mixed"} and not record.derivation_ids:
+        violations.append(
+            "derivation_ids are required for derived or mixed semantic levels"
+        )
+    if record.semantic_level in {"derived", "mixed", "invented"} and (
+        not record.atom_status_profile
+    ):
+        violations.append(
+            "atom_status_profile is required for non-extracted semantic levels"
+        )
+    leaked_support = {
+        "support",
+        "reported_support",
+        "exact_support",
+        "observed_support",
+    } & set(record.cheap_features)
+    if leaked_support:
+        violations.append(
+            "exact support cannot be a cheap feature: "
+            + ", ".join(sorted(leaked_support))
+        )
+    if record.controller_prediction is not None:
+        violations.append("controller_prediction is outside mining-stage scope")
+    if record.controller_uncertainty is not None:
+        violations.append("controller_uncertainty is outside mining-stage scope")
+    if record.causal_statistics is not None:
+        violations.append("causal_statistics are outside mining-stage scope")
+    if violations:
+        raise PatternRecordError(
+            "Derivation-stage PatternRecord violations: " + "; ".join(violations)
         )
     return record

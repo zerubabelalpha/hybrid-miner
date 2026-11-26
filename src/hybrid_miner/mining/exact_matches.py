@@ -22,6 +22,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from hybrid_miner.contracts.derivation_record import DerivationRecord
 from hybrid_miner.contracts.semantic_document import (
     ParserProvenance,
     SemanticAssertion,
@@ -183,6 +184,8 @@ def _evidence_index(
     documents: dict[tuple[str, str], SemanticDocument],
     bundle: OntologyBundle,
     excluded: set[DocumentKey] | None = None,
+    *,
+    semantic_mode: Literal["S1", "S2", "S3"] = "S1",
 ) -> dict[str, tuple[EvidenceEntry, ...]]:
     versions = {item.name: item.ontology_version for item in bundle.predicates}
     indexed: dict[str, list[EvidenceEntry]] = defaultdict(list)
@@ -252,8 +255,16 @@ def _evidence_index(
         for index in range(len(doc.rules))
         for part in range(len(document_rule_graph(doc, bundle, index)))
     )
-    if seen != expected or set(indexed) != facts:
+    if seen != expected:
         raise ValueError("facts, provenance, and document assertions do not agree")
+    if semantic_mode == "S1":
+        if set(indexed) != facts:
+            raise ValueError("facts, provenance, and document assertions do not agree")
+    else:
+        if not set(indexed) <= facts:
+            raise ValueError(
+                "provenance references atoms absent from the fact graph"
+            )
     return {atom: tuple(rows) for atom, rows in indexed.items()}
 
 
@@ -432,6 +443,7 @@ def _linked_binding(
     facts: set[str],
     evidence: dict[str, tuple[EvidenceEntry, ...]],
     documents: dict[tuple[str, str], SemanticDocument],
+    derivations: dict[str, DerivationRecord] | None = None,
 ) -> dict[str, object]:
     bindings = dict(zip(variables, values, strict=True))
     grounded = tuple(
@@ -440,7 +452,52 @@ def _linked_binding(
     )
     if any(atom not in facts for atom in grounded):
         raise ValueError("PeTTa binding does not resolve to emitted facts")
-    rows = [row for atom in grounded for row in evidence[atom]]
+    # Fact-reuse detection: for S2/S3, derived atoms resolve to their
+    # linked extraction hypotheses so the same underlying evidence is
+    # not double-counted across clauses.
+    if derivations is not None:
+        source_ids: list[str] = []
+        for atom in grounded:
+            derivation = derivations.get(atom)
+            if derivation is not None:
+                source_ids.extend(derivation.linked_extraction_hypothesis_ids)
+            else:
+                for entry in evidence.get(atom, ()):
+                    source_ids.append(entry.evidence_id)
+        if len(set(source_ids)) != len(source_ids):
+            raise _ReusedGroundFact(
+                "one binding reuses a ground fact across clauses"
+            )
+    elif len(set(grounded)) != len(grounded):
+        raise _ReusedGroundFact("one binding reuses a ground fact across clauses")
+    derivations_present = derivations is not None
+    rows: list[EvidenceEntry] = []
+    derivation_traces: list[dict[str, object]] = []
+    for atom in grounded:
+        if atom in evidence:
+            rows.extend(evidence[atom])
+            continue
+        if derivations_present and derivations is not None:
+            derivation = derivations.get(atom)
+            if derivation is not None:
+                derivation_traces.append(
+                    {
+                        "atom": atom,
+                        "derivation_id": derivation.derivation_id,
+                        "rule_or_computation": derivation.rule_or_computation,
+                        "linked_extraction_hypothesis_ids": list(
+                            derivation.linked_extraction_hypothesis_ids
+                        ),
+                    }
+                )
+                # Resolve to original extraction evidence via linked hypotheses
+                for eid in derivation.linked_extraction_hypothesis_ids:
+                    for ev_atom, ev_entries in evidence.items():
+                        if any(e.evidence_id == eid for e in ev_entries):
+                            rows.extend(ev_entries)
+                            break
+                continue
+        raise ValueError(f"no evidence for grounded atom {atom!r}")
     identities = {(row.corpus_id, row.document_id) for row in rows}
     if len(identities) != 1:
         raise ValueError("one binding crosses source documents")
@@ -501,13 +558,16 @@ def _linked_binding(
             }
         )
     corpus_id, document_id = next(iter(identities))
-    return {
+    result: dict[str, object] = {
         "variables": bindings,
         "facts": grounded,
         "corpus_id": corpus_id,
         "document_id": document_id,
         "evidence": linked,
     }
+    if derivation_traces:
+        result["derivation_trace"] = derivation_traces
+    return result
 
 
 def _binding_order(binding: dict[str, object]) -> tuple[str, str, str]:
@@ -536,6 +596,8 @@ def recover_exact_matches(
     max_bindings: int = _MAX_BINDINGS,
     max_output_bytes: int = _MAX_OUTPUT_BYTES,
     min_support: int = 2,
+    semantic_mode: Literal["S1", "S2", "S3"] = "S1",
+    derivations_path: Path | None = None,
 ) -> tuple[int, int]:
     """Validate artifacts, query PeTTa, and write accepted/rejected bindings."""
 
@@ -576,7 +638,20 @@ def recover_exact_matches(
         atoms_path=atoms_path,
     )
     documents = _documents(documents_path, bundle, quarantined)
-    evidence = _evidence_index(provenance_path, facts, documents, bundle, quarantined)
+    evidence = _evidence_index(
+        provenance_path,
+        facts,
+        documents,
+        bundle,
+        quarantined,
+        semantic_mode=semantic_mode,
+    )
+    derivations: dict[str, DerivationRecord] | None = None
+    if semantic_mode in ("S2", "S3") and derivations_path is not None:
+        derivations = {}
+        for line in _json_lines(derivations_path):
+            deriv_record = DerivationRecord.from_canonical_json(line)
+            derivations[deriv_record.result_atom] = deriv_record
     graph_sha256 = hashlib.sha256(atoms_path.read_bytes()).hexdigest()
     petta_revision = _revision(petta_root)
     miner_revision = _revision(miner_root)
@@ -643,6 +718,7 @@ def recover_exact_matches(
                             facts=facts,
                             evidence=evidence,
                             documents=documents,
+                            derivations=derivations,
                         )
                     )
                 except _ReusedGroundFact as error:
@@ -689,6 +765,7 @@ def recover_exact_matches(
                 "miner_revision": miner_revision,
                 "bundle_id": bundle.bundle_id,
                 "bundle_version": bundle.bundle_version,
+                "semantic_mode": semantic_mode,
             }
         )
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -744,6 +821,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=2,
         help="minimum distinct-fact bindings after filtering (default: 2)",
     )
+    arguments.add_argument(
+        "--semantic-mode",
+        choices=["S1", "S2", "S3"],
+        default="S1",
+    )
+    arguments.add_argument("--derivations", type=Path)
     options = arguments.parse_args(argv)
     try:
         accepted, rejected = recover_exact_matches(
@@ -762,6 +845,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout_seconds=options.timeout_seconds,
             max_bindings=options.max_bindings,
             max_output_bytes=options.max_output_bytes,
+            semantic_mode=options.semantic_mode,
+            derivations_path=options.derivations,
         )
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"error: {error}", file=sys.stderr)

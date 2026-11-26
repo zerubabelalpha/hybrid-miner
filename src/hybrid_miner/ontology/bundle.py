@@ -7,12 +7,16 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from hybrid_miner.contracts.semantic_document import SemanticDocument
+from hybrid_miner.contracts.semantic_document import (
+    SemanticAssertion,
+    SemanticDocument,
+)
 
 ONTOLOGY_BUNDLE_CONTRACT_VERSION: Literal["ontology-bundle-v1"] = "ontology-bundle-v1"
 _IDENTIFIER_RE = re.compile(r"^[^\s]+$")
@@ -32,6 +36,12 @@ def _unique_identifiers(values: tuple[str, ...]) -> tuple[str, ...]:
     return values
 
 
+@dataclass(frozen=True, slots=True)
+class ValidationResult:
+    ok: bool
+    errors: tuple[str, ...] = ()
+
+
 class _BundleModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -42,11 +52,27 @@ class PredicateSignature(_BundleModel):
     name: str
     ontology_version: str
     argument_types: tuple[tuple[str, ...], ...] = Field(min_length=1)
+    aliases: tuple[str, ...] = ()
+    canonical_of: str | None = None
 
     @field_validator("name", "ontology_version")
     @classmethod
     def validate_identifier(cls, value: str) -> str:
         return _identifier(value)
+
+    @field_validator("aliases")
+    @classmethod
+    def validate_aliases(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for alias in value:
+            _identifier(alias)
+        if len(set(value)) != len(value):
+            raise ValueError("aliases must be unique")
+        return value
+
+    @field_validator("canonical_of")
+    @classmethod
+    def validate_canonical_of(cls, value: str | None) -> str | None:
+        return _identifier(value) if value is not None else None
 
     @field_validator("argument_types")
     @classmethod
@@ -85,6 +111,7 @@ class OntologyBundle(_BundleModel):
         known_types = set(self.types)
         known_versions = set(self.ontology_versions)
         names: set[str] = set()
+        all_aliases: set[str] = set()
         for predicate in self.predicates:
             if predicate.name == "ProvisionalRelation":
                 raise ValueError(
@@ -93,6 +120,27 @@ class OntologyBundle(_BundleModel):
             if predicate.name in names:
                 raise ValueError(f"duplicate predicate {predicate.name!r}")
             names.add(predicate.name)
+            if predicate.name in all_aliases:
+                raise ValueError(
+                    f"predicate {predicate.name!r} collides with an existing alias"
+                )
+            for alias in predicate.aliases:
+                if alias in names or alias in all_aliases:
+                    raise ValueError(f"duplicate alias {alias!r}")
+                all_aliases.add(alias)
+            if predicate.canonical_of is not None:
+                if predicate.canonical_of not in names and (
+                    predicate.canonical_of not in all_aliases
+                ):
+                    raise ValueError(
+                        f"predicate {predicate.name!r} canonical_of "
+                        f"{predicate.canonical_of!r} is not a known predicate"
+                    )
+                if predicate.aliases:
+                    raise ValueError(
+                        f"predicate {predicate.name!r} cannot declare both "
+                        "aliases and canonical_of"
+                    )
             if predicate.ontology_version not in known_versions:
                 raise ValueError(
                     f"predicate {predicate.name!r} has undeclared ontology version"
@@ -132,10 +180,76 @@ class OntologyBundle(_BundleModel):
                 raise ValueError(
                     f"entity {entity.id!r} uses undeclared type {entity.type!r}"
                 )
-        document.validate_against_signatures(
-            ontology_versions=self.ontology_versions, signatures=self.signatures()
-        )
+        if self.ontology_versions != document.parser.ontology_versions:
+            raise ValueError(
+                "ontology signature versions do not match parser provenance"
+            )
+        for assertion in document.assertions:
+            result = self.validate_assertion(assertion)
+            if not result.ok:
+                raise ValueError(result.errors[0])
+        for rule in document.rules:
+            for literal in (*rule.antecedents, *rule.consequents):
+                result = self.validate_assertion(literal)
+                if not result.ok:
+                    raise ValueError(result.errors[0])
         return document
+
+    def alias_map(self) -> dict[str, str]:
+        """Map every alias name to its canonical predicate name."""
+
+        result: dict[str, str] = {}
+        for predicate in self.predicates:
+            for alias in predicate.aliases:
+                result[alias] = predicate.name
+            if predicate.canonical_of is not None:
+                result[predicate.name] = predicate.canonical_of
+        return result
+
+    def validate_assertion(self, assertion: SemanticAssertion) -> ValidationResult:
+        """Return ``{ok, errors}`` for one assertion against this bundle."""
+
+        signatures = self.signatures()
+        if assertion.predicate == "ProvisionalRelation":
+            assert assertion.provisional_relation_id is not None
+            if assertion.provisional_relation_id in signatures:
+                return ValidationResult(
+                    ok=False,
+                    errors=("provisional relation duplicates a catalog predicate",),
+                )
+            return ValidationResult(ok=True)
+        # Aliases are valid input vocabulary.  Validation is performed against
+        # the canonical signature while normalization retains the source name
+        # for a traceable AliasNormalize derivation.
+        canonical = self.alias_map().get(assertion.predicate, assertion.predicate)
+        expected = signatures.get(canonical)
+        if expected is None:
+            return ValidationResult(
+                ok=False,
+                errors=(
+                    f"unknown predicate {assertion.predicate!r}; "
+                    "use ProvisionalRelation",
+                ),
+            )
+        errors: list[str] = []
+        if len(assertion.argument_types) != len(expected):
+            errors.append(
+                f"predicate {assertion.predicate!r} expects argument types "
+                f"{[sorted(s) for s in expected]!r}, received "
+                f"{list(assertion.argument_types)!r}"
+            )
+        else:
+            for observed, allowed in zip(
+                assertion.argument_types, expected, strict=True
+            ):
+                if observed not in allowed:
+                    errors.append(
+                        f"predicate {assertion.predicate!r} expects argument types "
+                        f"{[sorted(s) for s in expected]!r}, received "
+                        f"{list(assertion.argument_types)!r}"
+                    )
+                    break
+        return ValidationResult(ok=not errors, errors=tuple(errors))
 
     def canonical_json(self) -> str:
         """Serialize the validated bundle as a stable JSON artifact."""

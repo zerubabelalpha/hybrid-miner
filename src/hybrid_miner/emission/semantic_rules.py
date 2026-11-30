@@ -164,9 +164,7 @@ def rule_graph(
                 )
                 declarations.append(f"(RuleProvisionalPredicate {identity} {relation})")
             else:
-                canonical = bundle.alias_map().get(
-                    literal.predicate, literal.predicate
-                )
+                canonical = bundle.canonical_predicate(literal.predicate)
                 signature = signatures[canonical]
                 predicate_id = symbols.predicate_symbol(
                     signature.name, signature.ontology_version

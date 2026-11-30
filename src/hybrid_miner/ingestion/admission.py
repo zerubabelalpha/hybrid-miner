@@ -80,7 +80,6 @@ class AdmissionManifest(BaseModel):
     provenance_sha256: Digest = Field(pattern=r"^[0-9a-f]{64}$")
     graph_sha256: Digest = Field(pattern=r"^[0-9a-f]{64}$")
     decisions: tuple[DocumentDecision, ...]
-    semantic_mode: Literal["S1", "S2", "S3"] = "S1"
 
     @model_validator(mode="after")
     def unique_documents(self) -> AdmissionManifest:

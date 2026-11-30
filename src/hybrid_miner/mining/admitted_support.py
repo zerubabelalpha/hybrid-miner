@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
-import json
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -12,6 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from hybrid_miner.contracts.derivation_record import DerivationRecord
+from hybrid_miner.emission.symbols import atom_id
+from hybrid_miner.ingestion.admission import AdmissionManifest, file_digest
 from hybrid_miner.ingestion.petta_gate import GateResult, gate_emitted_facts
 from hybrid_miner.mining.petta_runner import (
     MiningRun,
@@ -31,6 +32,7 @@ class AdmittedSupportRun:
     mining: MiningRun
     support_path: Path
     combined_atoms_path: Path | None = None
+    combined_admission_path: Path | None = None
     derived_atom_count: int = 0
     derivation_count: int = 0
 
@@ -51,22 +53,13 @@ def mine_admitted_support(
     min_support: int = 2,
     swipl: str = "swipl",
     timeout_seconds: int = 120,
-    semantic_mode: Literal["S1", "S2", "S3"] = "S1",
+    semantic_mode: Literal["S1", "S2"] = "S1",
     derived_atoms_path: str | Path | None = None,
     derivations_path: str | Path | None = None,
     combined_output_path: str | Path | None = None,
     combined_admission_path: str | Path | None = None,
 ) -> AdmittedSupportRun:
-    """Admit emitted facts, then mine only the returned admitted graph.
-
-    This is the integrated entry point. The raw-graph mining CLI remains
-    available separately for standalone use of hybrid-miner.
-
-    When *semantic_mode* is S2/S3 and *derived_atoms_path* is supplied, the
-    derived atoms are concatenated with the gated facts before mining.  In S1
-    (or when *derived_atoms_path* is None) behavior is byte-identical to the
-    S1-only path.
-    """
+    """Admit base facts, then mine them with S2 derivations if requested."""
 
     manifest = (
         Path(admission_path)
@@ -95,21 +88,46 @@ def mine_admitted_support(
     ):
         raise ValueError("min_support must be a positive integer")
 
-    merge_derived = (
-        semantic_mode in ("S2", "S3")
-        and derived_atoms_path is not None
+    merge_derived = semantic_mode == "S2"
+    if merge_derived and (derived_atoms_path is None or derivations_path is None):
+        raise ValueError("S2 mining requires --derived-atoms and --derivations")
+    if merge_derived and (
+        not Path(derived_atoms_path).is_file()
+        or not Path(derivations_path).is_file()
+    ):
+        raise FileNotFoundError("S2 derived atoms and derivations must both exist")
+    admitted = Path(admitted_atoms_path)
+    combined_path = (
+        Path(combined_output_path)
+        if combined_output_path is not None
+        else admitted.with_name(admitted.stem + ".combined.metta")
+        if merge_derived
+        else None
     )
-    combined_path: Path | None = None
-    if combined_output_path is not None:
-        combined_path = Path(combined_output_path)
-    combined_admission: Path | None = None
-    if combined_admission_path is not None:
-        combined_admission = Path(combined_admission_path)
-    if merge_derived and (combined_path is None or combined_admission is None):
-        raise ValueError(
-            "S2/S3 with derived atoms requires --combined-output and "
-            "--combined-admission"
+    combined_admission = (
+        Path(combined_admission_path)
+        if combined_admission_path is not None
+        else admitted.with_name(admitted.stem + ".combined-admission.json")
+        if merge_derived
+        else None
+    )
+    if combined_path is not None and combined_path.exists():
+        raise FileExistsError(f"combined output already exists: {combined_path}")
+    if combined_admission is not None and combined_admission.exists():
+        raise FileExistsError(
+            f"combined admission output already exists: {combined_admission}"
         )
+    if merge_derived:
+        assert combined_path is not None and combined_admission is not None
+        s2_paths = (
+            *paths,
+            Path(derived_atoms_path),
+            Path(derivations_path),
+            combined_path,
+            combined_admission,
+        )
+        if len({path.resolve() for path in s2_paths}) != len(s2_paths):
+            raise ValueError("S2 inputs and outputs must all differ")
 
     admission = gate_emitted_facts(
         bundle=bundle,
@@ -136,54 +154,50 @@ def mine_admitted_support(
 
     if merge_derived:
         assert derived_atoms_path is not None
+        assert (
+            derivations_path is not None
+            and combined_path is not None
+            and combined_admission is not None
+        )
         derived_path = Path(derived_atoms_path)
-        if not derived_path.is_file():
-            raise FileNotFoundError(f"derived atoms not found: {derived_path}")
-        if combined_path is not None and combined_path.exists():
-            raise FileExistsError(f"combined output already exists: {combined_path}")
-        gated_text = admission.atoms_path.read_text(encoding="utf-8")
-        derived_text = derived_path.read_text(encoding="utf-8")
-        derived_lines = [
-            line for line in derived_text.splitlines() if line
+        derivation_path = Path(derivations_path)
+        supplied_atoms = {
+            line for line in derived_path.read_text(encoding="utf-8").splitlines() if line
+        }
+        derivations = [
+            DerivationRecord.from_canonical_json(line)
+            for line in derivation_path.read_text(encoding="utf-8").splitlines()
+            if line
         ]
+        derivation_atoms = {record.result_atom for record in derivations}
+        untraced = supplied_atoms - derivation_atoms
+        if untraced:
+            raise ValueError("derived atoms must each have a derivation record")
+        admitted_atoms = {
+            line for line in admission.atoms_path.read_text(encoding="utf-8").splitlines() if line
+        }
+        admitted_ids = {atom_id(atom) for atom in admitted_atoms}
+        eligible = [
+            record
+            for record in derivations
+            if record.result_atom in supplied_atoms
+            and all(premise in admitted_ids for premise in record.premises)
+        ]
+        derived_lines = sorted(
+            {record.result_atom for record in eligible} - admitted_atoms
+        )
         derived_count = len(derived_lines)
-        gated_sha = hashlib.sha256(admission.atoms_path.read_bytes()).hexdigest()
-        derived_sha = hashlib.sha256(derived_path.read_bytes()).hexdigest()
-        if derivations_path is not None:
-            deriv_file = Path(derivations_path)
-            if deriv_file.is_file():
-                derivation_count = sum(
-                    1 for line in deriv_file.read_text(encoding="utf-8").splitlines()
-                    if line
-                )
-        combined_content = gated_text
-        if gated_text and not gated_text.endswith("\n"):
-            combined_content += "\n"
-        combined_content += "\n".join(derived_lines)
-        if derived_lines:
-            combined_content += "\n"
-        assert combined_path is not None
+        derivation_count = len(eligible)
+        combined_content = "\n".join(sorted(admitted_atoms | set(derived_lines))) + "\n"
         combined_path.parent.mkdir(parents=True, exist_ok=True)
         combined_path.write_text(combined_content, encoding="utf-8", newline="\n")
-        combined_sha = hashlib.sha256(combined_content.encode("utf-8")).hexdigest()
-        assert combined_admission is not None
-        combined_admission.parent.mkdir(parents=True, exist_ok=True)
-        combined_admission.write_text(
-            json.dumps(
-                {
-                    "semantic_mode": semantic_mode,
-                    "gated_facts_sha256": gated_sha,
-                    "derived_atoms_sha256": derived_sha,
-                    "combined_graph_sha256": combined_sha,
-                    "derived_atom_count": derived_count,
-                    "derivation_count": derivation_count,
-                },
-                sort_keys=True,
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
+        admission_manifest = admission.admission_path or manifest
+        base_manifest = AdmissionManifest.model_validate_json(
+            admission_manifest.read_text(encoding="utf-8")
         )
+        base_manifest.model_copy(
+            update={"graph_sha256": file_digest(combined_path)}
+        ).write(combined_admission)
         mining_atoms_path = combined_path
 
     mining = mine_support(
@@ -199,6 +213,7 @@ def mine_admitted_support(
         mining,
         write_support_jsonl(mining, output),
         combined_atoms_path=combined_path if merge_derived else None,
+        combined_admission_path=combined_admission if merge_derived else None,
         derived_atom_count=derived_count,
         derivation_count=derivation_count,
     )
@@ -223,9 +238,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--swipl", default="swipl")
     parser.add_argument(
         "--semantic-mode",
-        choices=["S1", "S2", "S3"],
+        choices=["S1", "S2"],
         default="S1",
-        help="S1=extraction-only (default), S2=merge derived atoms, S3=allow invented",
+        help="S1=extraction-only (default), S2=merge admitted derivations",
     )
     parser.add_argument("--derived-atoms", type=Path)
     parser.add_argument("--derivations", type=Path)

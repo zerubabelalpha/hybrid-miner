@@ -109,7 +109,7 @@ def test_rejects_empty_or_duplicate_type_alternatives(constraint) -> None:
         PatternRecord.model_validate(data)
 
 
-@pytest.mark.parametrize("version", [None, "pattern-record-v2"])
+@pytest.mark.parametrize("version", [None, "pattern-record-v3"])
 def test_requires_supported_contract_version(version: str | None) -> None:
     data = valid_record_data()
     if version is None:

@@ -5,6 +5,9 @@ from pathlib import Path
 import pytest
 
 from hybrid_miner.ingestion.petta_gate import GateResult
+from hybrid_miner.ingestion.admission import AdmissionManifest
+from hybrid_miner.contracts.derivation_record import DerivationRecord
+from hybrid_miner.emission.symbols import atom_id
 from hybrid_miner.mining import admitted_support
 from hybrid_miner.mining.petta_runner import MiningRun
 from hybrid_miner.ontology import OntologyBundle
@@ -116,3 +119,74 @@ def test_existing_support_output_fails_before_admission(tmp_path, monkeypatch) -
     monkeypatch.setattr(admitted_support, "gate_emitted_facts", unexpected_admission)
     with pytest.raises(FileExistsError, match="already exists"):
         admitted_support.mine_admitted_support(bundle=_bundle(), **paths)
+
+
+def test_s2_requires_artifacts_before_admission(tmp_path, monkeypatch) -> None:
+    def unexpected_admission(**_kwargs):
+        raise AssertionError("admission must not run")
+
+    monkeypatch.setattr(admitted_support, "gate_emitted_facts", unexpected_admission)
+    with pytest.raises(ValueError, match="requires --derived-atoms"):
+        admitted_support.mine_admitted_support(
+            bundle=_bundle(), **_paths(tmp_path), semantic_mode="S2"
+        )
+
+
+def test_s2_keeps_only_derivations_grounded_in_admitted_facts(tmp_path, monkeypatch) -> None:
+    paths = _paths(tmp_path)
+    admitted = tmp_path / "gate-returned.metta"
+    kept = "(Event@upper-v1 kept)"
+    admitted.write_text(kept + "\n", encoding="utf-8")
+    manifest = tmp_path / "admission.json"
+    AdmissionManifest(
+        contract_version="document-admission-v1",
+        bundle_sha256="0" * 64,
+        documents_sha256="0" * 64,
+        provenance_sha256="0" * 64,
+        graph_sha256="0" * 64,
+        decisions=(),
+    ).write(manifest)
+    gate = GateResult(
+        1, 0, 1, admitted, paths["quarantine_path"], admission_path=manifest
+    )
+    derived = tmp_path / "derived.metta"
+    accepted_result = "(Event@upper-v1 derived-kept)"
+    rejected_result = "(Event@upper-v1 derived-rejected)"
+    derived.write_text(accepted_result + "\n" + rejected_result + "\n", encoding="utf-8")
+    derivations = tmp_path / "derivations.jsonl"
+    derivations.write_text(
+        DerivationRecord.create(
+            premises=(atom_id(kept),), rule="AliasNormalize", operator_version="v3",
+            result_atom=accepted_result, ops=1,
+        ).to_canonical_json()
+        + "\n"
+        + DerivationRecord.create(
+            premises=(atom_id("(Event@upper-v1 rejected)"),), rule="AliasNormalize",
+            operator_version="v3", result_atom=rejected_result, ops=1,
+        ).to_canonical_json()
+        + "\n",
+        encoding="utf-8",
+    )
+    mining = MiningRun((), "digest", "petta-revision", "miner-revision")
+    received: list[Path] = []
+    monkeypatch.setattr(admitted_support, "gate_emitted_facts", lambda **_kwargs: gate)
+    monkeypatch.setattr(
+        admitted_support,
+        "mine_support",
+        lambda **kwargs: (received.append(kwargs["atoms_path"]) or mining),
+    )
+    monkeypatch.setattr(admitted_support, "write_support_jsonl", lambda _run, path: Path(path))
+
+    result = admitted_support.mine_admitted_support(
+        bundle=_bundle(),
+        **paths,
+        semantic_mode="S2",
+        derived_atoms_path=derived,
+        derivations_path=derivations,
+    )
+
+    assert received == [result.combined_atoms_path]
+    combined = result.combined_atoms_path.read_text(encoding="utf-8")
+    assert accepted_result in combined
+    assert rejected_result not in combined
+    assert result.combined_admission_path.is_file()

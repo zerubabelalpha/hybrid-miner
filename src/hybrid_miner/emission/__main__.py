@@ -18,8 +18,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments.add_argument("--atoms-output", required=True, type=Path)
     arguments.add_argument("--metadata-output", required=True, type=Path)
     arguments.add_argument("--provenance-output", required=True, type=Path)
-    arguments.add_argument("--status-output", type=Path)
-    arguments.add_argument("--normalized-output", type=Path)
     options = arguments.parse_args(argv)
     try:
         result = emit_petta(
@@ -28,8 +26,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             atoms_path=options.atoms_output,
             metadata_path=options.metadata_output,
             provenance_path=options.provenance_output,
-            status_path=options.status_output,
-            normalized_path=options.normalized_output,
         )
     except (OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
@@ -39,10 +35,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if result.rules:
         print(f"Declarative source rules: {result.rules}")
     print(f"Provenance: {result.provenance_path}")
-    if result.status_path is not None:
-        print(f"Atom status: {result.status_path}")
-    if result.normalized_path is not None:
-        print(f"Normalized facts: {result.normalized_path}")
     return 0
 
 

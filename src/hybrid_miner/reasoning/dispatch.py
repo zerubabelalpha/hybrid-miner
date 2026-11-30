@@ -32,7 +32,12 @@ OPERATOR_ORDER = (
 )
 
 
-def _parse_atom(atom: str, bundle: OntologyBundle) -> SemanticAssertion | None:
+def _parse_atom(
+    atom: str,
+    bundle: OntologyBundle,
+    *,
+    argument_types: tuple[str, ...] | None = None,
+) -> SemanticAssertion | None:
     """Parse one graph atom into a typed assertion without losing aliases."""
 
     parsed = parse_expression(atom)
@@ -43,14 +48,26 @@ def _parse_atom(atom: str, bundle: OntologyBundle) -> SemanticAssertion | None:
         return None
     predicate = head.rsplit("@", 1)[0]
     arguments = tuple(value for value in parsed[1:] if isinstance(value, str))
-    canonical = bundle.alias_map().get(predicate, predicate)
+    canonical = bundle.canonical_predicate(predicate)
     signature = bundle.signatures().get(canonical)
     if signature is None or len(arguments) != len(signature):
         return None
+    if argument_types is None and any(len(allowed) != 1 for allowed in signature):
+        # Graph atoms do not encode concrete argument types.  Provenance is
+        # required for union-typed predicates rather than guessing one.
+        return None
+    if argument_types is not None:
+        if len(argument_types) != len(signature) or any(
+            actual not in allowed
+            for actual, allowed in zip(argument_types, signature, strict=True)
+        ):
+            return None
+    else:
+        argument_types = tuple(next(iter(allowed)) for allowed in signature)
     return SemanticAssertion(
         predicate=predicate,
         arguments=arguments,
-        argument_types=tuple(next(iter(allowed)) for allowed in signature),
+        argument_types=argument_types,
         status="extracted-hypothesis",
         confidence=1.0,
         source_spans=(SourceSpan(start=0, end=1),),
@@ -75,16 +92,24 @@ def _load_provenance(
         evidence_id = payload.get("evidence_id")
         if not isinstance(atom, str) or not isinstance(raw, dict):
             continue
-        parsed = _parse_atom(atom, bundle)
-        if parsed is None:
-            continue
         spans = raw.get("source_spans", [])
         try:
+            argument_types = raw.get("argument_types")
+            if not (
+                isinstance(argument_types, list)
+                and all(isinstance(value, str) for value in argument_types)
+            ):
+                continue
+            parsed = _parse_atom(atom, bundle, argument_types=tuple(argument_types))
+            if parsed is None:
+                continue
             source_spans = tuple(SourceSpan.model_validate(span) for span in spans)
             if not source_spans:
                 source_spans = parsed.source_spans
-            parsed = parsed.model_copy(
-                update={
+            parsed = SemanticAssertion.model_validate(
+                {
+                    **parsed.model_dump(),
+                    "argument_types": argument_types,
                     "confidence": float(raw.get("confidence", 1.0)),
                     "factuality": raw.get("factuality"),
                     "notes": raw.get("notes"),
@@ -110,8 +135,7 @@ def _unique_assertions(
     seen: set[str] = set()
     result: list[SemanticAssertion] = []
     for assertion in assertions:
-        canonical = bundle.alias_map().get(assertion.predicate, assertion.predicate)
-        version = versions.get(canonical)
+        version = versions.get(bundle.canonical_predicate(assertion.predicate))
         if version is None:
             continue
         atom = f"({assertion.predicate}@{version} {' '.join(assertion.arguments)})"
@@ -119,11 +143,6 @@ def _unique_assertions(
             seen.add(atom)
             result.append(assertion)
     return result
-
-
-def _record_cost(record: DerivationRecord) -> int:
-    value = record.resource_cost.get("ops", 0)
-    return value if isinstance(value, int) and value >= 0 else 0
 
 
 def _with_evidence(
@@ -138,7 +157,7 @@ def _with_evidence(
             }
         )
     )
-    return record.with_source_evidence(links)
+    return record.with_sources(links)
 
 
 def run_operators(
@@ -152,7 +171,7 @@ def run_operators(
     transition_table: dict[str, str] | None = None,
     provenance_path: str | Path | None = None,
 ) -> tuple[int, int]:
-    """Run enabled operators in fixed order under one global operation budget."""
+    """Run enabled operators in fixed order under one derivation-cost budget."""
 
     if ops_budget < 1:
         raise ValueError("ops_budget must be a positive integer")
@@ -167,29 +186,20 @@ def run_operators(
     atoms = [line for line in atoms_file.read_text(encoding="utf-8").splitlines() if line]
     parsed_atoms = [assertion for atom in atoms if (assertion := _parse_atom(atom, bundle))]
     evidence_by_atom: dict[str, tuple[str, ...]] = {}
-    source_assertions = parsed_atoms
+    assertions = parsed_atoms
     if provenance_path is not None and Path(provenance_path).is_file():
-        source_assertions, evidence_by_atom = _load_provenance(Path(provenance_path), bundle)
-        # Provenance does not include caller-added graph atoms (for example an
-        # alias atom supplied by another ingestion path). Retain them so the
-        # graph remains the complete executable input.
-        known = {(item.predicate, item.arguments) for item in source_assertions}
-        source_assertions.extend(
-            item
-            for item in parsed_atoms
-            if (item.predicate, item.arguments) not in known
-        )
-    assertions = _unique_assertions(source_assertions, bundle)
-    # If provenance was unavailable or incomplete, keep the graph as the
-    # authority for executable atoms while retaining source-order where known.
+        prov_assertions, evidence_by_atom = _load_provenance(Path(provenance_path), bundle)
+        known = {(item.predicate, item.arguments) for item in prov_assertions}
+        assertions = prov_assertions + [
+            item for item in parsed_atoms if (item.predicate, item.arguments) not in known
+        ]
+    assertions = _unique_assertions(assertions, bundle)
     if not assertions:
         assertions = parsed_atoms
 
     signatures = bundle.signatures()
-    before_type = next(iter(signatures["Before"][0])) if "Before" in signatures else None
-    decreased_type = next(iter(signatures["Decreased"][0])) if "Decreased" in signatures else None
-    temporal_inputs = [a for a in assertions if before_type and a.argument_types[0] == before_type]
-    measure_inputs = [a for a in assertions if decreased_type and a.argument_types[0] == decreased_type]
+    temporal_inputs = assertions if "Before" in signatures else []
+    measure_inputs = assertions if "Decreased" in signatures else []
     state_inputs = [a for a in assertions if a.argument_types == ("State",)]
 
     records: list[DerivationRecord] = []
@@ -199,13 +209,15 @@ def run_operators(
         nonlocal spent
         if record is None:
             return False
-        cost = _record_cost(record)
-        if spent + cost > ops_budget:
+        if spent + record.ops > ops_budget:
             return False
         records.append(_with_evidence(record, evidence_by_atom))
-        spent += cost
+        spent += record.ops
         return True
 
+    unknown = set(enabled) - set(OPERATOR_ORDER)
+    if unknown:
+        raise ValueError(f"unknown operators: {', '.join(sorted(unknown))}")
     for name in enabled:
         remaining = ops_budget - spent
         if remaining < 2:
@@ -217,7 +229,7 @@ def run_operators(
                 if ops_budget - spent < 2:
                     break
         elif name == "ContradictionCheck":
-            add(contradiction_check(source_assertions, bundle, ops_budget=remaining))
+            add(contradiction_check(assertions, bundle, ops_budget=remaining))
         elif name == "TemporalOrder":
             add(temporal_order(temporal_inputs, bundle, ops_budget=remaining))
         elif name == "FSMTransition":

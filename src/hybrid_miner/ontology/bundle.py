@@ -53,7 +53,6 @@ class PredicateSignature(_BundleModel):
     ontology_version: str
     argument_types: tuple[tuple[str, ...], ...] = Field(min_length=1)
     aliases: tuple[str, ...] = ()
-    canonical_of: str | None = None
 
     @field_validator("name", "ontology_version")
     @classmethod
@@ -68,11 +67,6 @@ class PredicateSignature(_BundleModel):
         if len(set(value)) != len(value):
             raise ValueError("aliases must be unique")
         return value
-
-    @field_validator("canonical_of")
-    @classmethod
-    def validate_canonical_of(cls, value: str | None) -> str | None:
-        return _identifier(value) if value is not None else None
 
     @field_validator("argument_types")
     @classmethod
@@ -128,19 +122,6 @@ class OntologyBundle(_BundleModel):
                 if alias in names or alias in all_aliases:
                     raise ValueError(f"duplicate alias {alias!r}")
                 all_aliases.add(alias)
-            if predicate.canonical_of is not None:
-                if predicate.canonical_of not in names and (
-                    predicate.canonical_of not in all_aliases
-                ):
-                    raise ValueError(
-                        f"predicate {predicate.name!r} canonical_of "
-                        f"{predicate.canonical_of!r} is not a known predicate"
-                    )
-                if predicate.aliases:
-                    raise ValueError(
-                        f"predicate {predicate.name!r} cannot declare both "
-                        "aliases and canonical_of"
-                    )
             if predicate.ontology_version not in known_versions:
                 raise ValueError(
                     f"predicate {predicate.name!r} has undeclared ontology version"
@@ -202,9 +183,21 @@ class OntologyBundle(_BundleModel):
         for predicate in self.predicates:
             for alias in predicate.aliases:
                 result[alias] = predicate.name
-            if predicate.canonical_of is not None:
-                result[predicate.name] = predicate.canonical_of
         return result
+
+    def canonical_predicate(self, predicate: str) -> str:
+        """Return the catalog predicate represented by *predicate*."""
+
+        return self.alias_map().get(predicate, predicate)
+
+    def predicate_version(self, predicate: str) -> str:
+        """Return the version of a catalog predicate or one of its aliases."""
+
+        canonical = self.canonical_predicate(predicate)
+        for signature in self.predicates:
+            if signature.name == canonical:
+                return signature.ontology_version
+        raise ValueError(f"unknown predicate {predicate!r}")
 
     def validate_assertion(self, assertion: SemanticAssertion) -> ValidationResult:
         """Return ``{ok, errors}`` for one assertion against this bundle."""
@@ -219,9 +212,9 @@ class OntologyBundle(_BundleModel):
                 )
             return ValidationResult(ok=True)
         # Aliases are valid input vocabulary.  Validation is performed against
-        # the canonical signature while normalization retains the source name
-        # for a traceable AliasNormalize derivation.
-        canonical = self.alias_map().get(assertion.predicate, assertion.predicate)
+        # the canonical signature while emission retains the source name for
+        # a traceable AliasNormalize derivation.
+        canonical = self.canonical_predicate(assertion.predicate)
         expected = signatures.get(canonical)
         if expected is None:
             return ValidationResult(

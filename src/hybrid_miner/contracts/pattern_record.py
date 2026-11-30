@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-SemanticLevel = Literal["surface", "extracted", "derived", "mixed", "invented"]
+SemanticLevel = Literal["surface", "extracted", "derived", "mixed"]
 TypeConstraint = str | tuple[str, ...]
 
 
@@ -53,7 +53,7 @@ class PatternProvenance(_ContractModel):
     reasoner_version: str | None = None
     model_version: str | None = None
     experiment_version: str | None = None
-    semantic_mode: Literal["S1", "S2", "S3"] = "S1"
+    semantic_mode: Literal["S1", "S2"] = "S1"
 
     @field_validator("corpus_id", "parser_version")
     @classmethod
@@ -123,8 +123,6 @@ class PatternRecord(_ContractModel):
     causal_statistics: dict[str, float] | None = None
     runtime_cost: float | None = None
     status: str
-    # pattern-record-v2 additions (defaulted for v1 backward compatibility)
-    atom_status_profile: dict[str, Any] = Field(default_factory=dict)
     derivation_ids: tuple[str, ...] = ()
 
     @field_validator("id", "canonical_term", "status")
@@ -238,7 +236,6 @@ class PatternRecord(_ContractModel):
         "cheap_endpoint",
         "expensive_endpoint",
         "expensive_trace",
-        "atom_status_profile",
     )
     @classmethod
     def validate_json_payload(cls, value: Any, info: Any) -> Any:
@@ -338,17 +335,12 @@ def validate_extraction_pattern_record(record: PatternRecord) -> PatternRecord:
 
 
 def validate_derivation_pattern_record(record: PatternRecord) -> PatternRecord:
-    """Validate a pattern-record-v2 produced by S2/S3 semantic construction.
-
-    Allows derived, mixed, and invented semantic levels, plus
-    semantic_consequences and derivation_or_definition.  Requires
-    atom_status_profile and derivation_ids for non-extracted records.
-    """
+    """Validate a pattern-record-v2 produced by S2 semantic construction."""
 
     violations: list[str] = []
-    if record.semantic_level not in {"extracted", "derived", "mixed", "invented"}:
+    if record.semantic_level not in {"extracted", "derived", "mixed"}:
         violations.append(
-            "semantic_level must be extracted, derived, mixed, or invented"
+            "semantic_level must be extracted, derived, or mixed"
         )
     if not record.generator_history:
         violations.append("generator_history is required for mined records")
@@ -359,12 +351,6 @@ def validate_derivation_pattern_record(record: PatternRecord) -> PatternRecord:
     if record.semantic_level in {"derived", "mixed"} and not record.derivation_ids:
         violations.append(
             "derivation_ids are required for derived or mixed semantic levels"
-        )
-    if record.semantic_level in {"derived", "mixed", "invented"} and (
-        not record.atom_status_profile
-    ):
-        violations.append(
-            "atom_status_profile is required for non-extracted semantic levels"
         )
     leaked_support = {
         "support",

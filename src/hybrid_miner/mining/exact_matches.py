@@ -167,7 +167,7 @@ def _expected_atom(
         assert assertion.provisional_relation_id is not None
         operands = [f"rel:{component(assertion.provisional_relation_id)}"]
     else:
-        version = versions[assertion.predicate]
+        version = versions[bundle.canonical_predicate(assertion.predicate)]
         operands = []
     if row.ontology_version != version:
         raise ValueError(f"wrong ontology version for {row.evidence_id}")
@@ -185,7 +185,7 @@ def _evidence_index(
     bundle: OntologyBundle,
     excluded: set[DocumentKey] | None = None,
     *,
-    semantic_mode: Literal["S1", "S2", "S3"] = "S1",
+    semantic_mode: Literal["S1", "S2"] = "S1",
 ) -> dict[str, tuple[EvidenceEntry, ...]]:
     versions = {item.name: item.ontology_version for item in bundle.predicates}
     indexed: dict[str, list[EvidenceEntry]] = defaultdict(list)
@@ -452,7 +452,7 @@ def _linked_binding(
     )
     if any(atom not in facts for atom in grounded):
         raise ValueError("PeTTa binding does not resolve to emitted facts")
-    # Fact-reuse detection: for S2/S3, derived atoms resolve to their
+    # Fact-reuse detection: for S2, derived atoms resolve to their
     # linked extraction hypotheses so the same underlying evidence is
     # not double-counted across clauses.
     if derivations is not None:
@@ -460,7 +460,7 @@ def _linked_binding(
         for atom in grounded:
             derivation = derivations.get(atom)
             if derivation is not None:
-                source_ids.extend(derivation.linked_extraction_hypothesis_ids)
+                source_ids.extend(derivation.source_evidence_ids)
             else:
                 for entry in evidence.get(atom, ()):
                     source_ids.append(entry.evidence_id)
@@ -484,14 +484,12 @@ def _linked_binding(
                     {
                         "atom": atom,
                         "derivation_id": derivation.derivation_id,
-                        "rule_or_computation": derivation.rule_or_computation,
-                        "linked_extraction_hypothesis_ids": list(
-                            derivation.linked_extraction_hypothesis_ids
-                        ),
+                        "rule": derivation.rule,
+                        "source_evidence_ids": list(derivation.source_evidence_ids),
                     }
                 )
                 # Resolve to original extraction evidence via linked hypotheses
-                for eid in derivation.linked_extraction_hypothesis_ids:
+                for eid in derivation.source_evidence_ids:
                     for ev_atom, ev_entries in evidence.items():
                         if any(e.evidence_id == eid for e in ev_entries):
                             rows.extend(ev_entries)
@@ -596,7 +594,7 @@ def recover_exact_matches(
     max_bindings: int = _MAX_BINDINGS,
     max_output_bytes: int = _MAX_OUTPUT_BYTES,
     min_support: int = 2,
-    semantic_mode: Literal["S1", "S2", "S3"] = "S1",
+    semantic_mode: Literal["S1", "S2"] = "S1",
     derivations_path: Path | None = None,
 ) -> tuple[int, int]:
     """Validate artifacts, query PeTTa, and write accepted/rejected bindings."""
@@ -647,7 +645,9 @@ def recover_exact_matches(
         semantic_mode=semantic_mode,
     )
     derivations: dict[str, DerivationRecord] | None = None
-    if semantic_mode in ("S2", "S3") and derivations_path is not None:
+    if semantic_mode == "S2":
+        if derivations_path is None or not derivations_path.is_file():
+            raise ValueError("S2 exact matching requires a derivations file")
         derivations = {}
         for line in _json_lines(derivations_path):
             deriv_record = DerivationRecord.from_canonical_json(line)
@@ -823,7 +823,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     arguments.add_argument(
         "--semantic-mode",
-        choices=["S1", "S2", "S3"],
+        choices=["S1", "S2"],
         default="S1",
     )
     arguments.add_argument("--derivations", type=Path)

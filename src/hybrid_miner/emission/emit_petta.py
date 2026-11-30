@@ -11,7 +11,6 @@ import json
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from hybrid_miner.contracts.semantic_document import (
     ParserProvenance,
@@ -20,7 +19,6 @@ from hybrid_miner.contracts.semantic_document import (
 )
 from hybrid_miner.emission import symbols
 from hybrid_miner.emission.semantic_rules import document_rule_graph
-from hybrid_miner.normalization import normalize_assertion
 from hybrid_miner.ontology import OntologyBundle
 
 
@@ -34,8 +32,6 @@ class EmissionResult:
     metadata_path: Path
     provenance_path: Path
     rules: int = 0
-    status_path: Path | None = None
-    normalized_path: Path | None = None
 
 
 def _entity_symbol(document: SemanticDocument, entity_id: str) -> str:
@@ -62,8 +58,7 @@ def _fact(
         # Alias predicates use their canonical predicate's ontology version,
         # but keep their source head.  S2 can therefore derive and explain the
         # canonical atom instead of silently rewriting the extraction.
-        canonical = bundle.alias_map().get(assertion.predicate, assertion.predicate)
-        version = versions[canonical]
+        version = versions[bundle.canonical_predicate(assertion.predicate)]
         operands = []
     head = symbols.predicate_symbol(assertion.predicate, version)
     operands.extend(
@@ -83,27 +78,6 @@ def _fact(
         "assertion": assertion.model_dump(mode="json"),
     }
     return fact, evidence
-
-
-def _normalized_fact(
-    document: SemanticDocument,
-    assertion: SemanticAssertion,
-    bundle: OntologyBundle,
-) -> str:
-    """Build the alias-resolved, version-qualified atom for one assertion."""
-
-    normalized = normalize_assertion(assertion, bundle)
-    if assertion.predicate == "ProvisionalRelation":
-        assert assertion.provisional_relation_id is not None
-        relation = f"rel:{symbols.component(assertion.provisional_relation_id)}"
-        operands = [relation]
-    else:
-        operands = []
-    head = symbols.predicate_symbol(normalized.predicate, normalized.ontology_version)
-    operands.extend(
-        _entity_symbol(document, entity_id) for entity_id in assertion.arguments
-    )
-    return f"({head} {' '.join(operands)})"
 
 
 def _assertion_metadata(
@@ -171,44 +145,6 @@ def assertion_metadata(
     return lines
 
 
-def _write_atom_status(
-    metadata_writer: Any,
-    status_writer: Any,
-    atom: str,
-    evidence: dict[str, object],
-) -> None:
-    """Emit one ``(AtomStatus … extracted-hypothesis)`` metadata line.
-
-    When *status_writer* is open, also write a ``facts.status.jsonl`` row keyed
-    by the stable ``atom:`` ID so the Python side can join status without
-    re-parsing the metadata space.
-    """
-
-    fact_id = symbols.atom_id(atom)
-    metadata_writer.write(f"(AtomStatus {fact_id} extracted-hypothesis)\n")
-    if status_writer is not None:
-        record: dict[str, object] = {
-            "fact_id": fact_id,
-            "atom": atom,
-            "status": "extracted-hypothesis",
-        }
-        if evidence.get("kind") == "rule":
-            record["rule_index"] = evidence["rule_index"]
-            record["fact_index"] = evidence["fact_index"]
-        else:
-            record["source_assertion_index"] = evidence["assertion_index"]
-        status_writer.write(
-            json.dumps(
-                record,
-                allow_nan=False,
-                ensure_ascii=False,
-                separators=(",", ":"),
-                sort_keys=True,
-            )
-            + "\n"
-        )
-
-
 def emit_petta(
     *,
     bundle: OntologyBundle,
@@ -216,47 +152,33 @@ def emit_petta(
     atoms_path: str | Path,
     metadata_path: str | Path,
     provenance_path: str | Path,
-    status_path: str | Path | None = None,
-    normalized_path: str | Path | None = None,
 ) -> EmissionResult:
     """Revalidate accepted JSONL and emit deterministic facts plus evidence.
 
     A source line with a bad contract, mismatched ontology, or repeated document
     ID aborts emission. Existing artifacts are never overwritten.
 
-    When *status_path* is given, a ``facts.status.jsonl`` sidecar is written
-    alongside the other artifacts, keyed by stable ``atom:`` IDs.  When
-    *normalized_path* is given, a ``facts.normalized.metta`` sidecar is written
-    with alias-resolved, version-qualified atoms.
+    Alias spellings retain their source predicate while using the canonical
+    predicate version.  The reasoner resolves aliases while preserving the
+    source atom for provenance.
     """
 
     source = Path(input_path)
     atoms = Path(atoms_path)
     metadata = Path(metadata_path)
     provenance = Path(provenance_path)
-    status = Path(status_path) if status_path is not None else None
-    normalized = Path(normalized_path) if normalized_path is not None else None
-    all_paths: list[Path] = [source, atoms, metadata, provenance]
-    if status is not None:
-        all_paths.append(status)
-    if normalized is not None:
-        all_paths.append(normalized)
-    if len({path.resolve() for path in all_paths}) != len(all_paths):
+    if len({path.resolve() for path in (source, atoms, metadata, provenance)}) != 4:
         raise ValueError("emission input and output paths must differ")
     if not source.is_file():
         raise FileNotFoundError(f"Validated document JSONL not found: {source}")
-    for output in (atoms, metadata, provenance, status, normalized):
-        if output is not None and output.exists():
+    for output in (atoms, metadata, provenance):
+        if output.exists():
             raise FileExistsError(f"Output already exists: {output}")
 
     versions = {item.name: item.ontology_version for item in bundle.predicates}
     atoms.parent.mkdir(parents=True, exist_ok=True)
     metadata.parent.mkdir(parents=True, exist_ok=True)
     provenance.parent.mkdir(parents=True, exist_ok=True)
-    if status is not None:
-        status.parent.mkdir(parents=True, exist_ok=True)
-    if normalized is not None:
-        normalized.parent.mkdir(parents=True, exist_ok=True)
     count = 0
     rule_count = 0
     fact_count = 0
@@ -280,22 +202,6 @@ def emit_petta(
                 provenance.open("x", encoding="utf-8", newline="\n")
             )
             created.append(provenance)
-            status_writer = (
-                files.enter_context(status.open("x", encoding="utf-8", newline="\n"))
-                if status is not None
-                else None
-            )
-            if status is not None:
-                created.append(status)
-            normalized_writer = (
-                files.enter_context(
-                    normalized.open("x", encoding="utf-8", newline="\n")
-                )
-                if normalized is not None
-                else None
-            )
-            if normalized is not None:
-                created.append(normalized)
             for predicate in bundle.predicates:
                 head = symbols.predicate_symbol(
                     predicate.name, predicate.ontology_version
@@ -348,13 +254,6 @@ def emit_petta(
                         atom_writer.write(fact + "\n")
                         emitted_facts.add(fact)
                         fact_count += 1
-                        _write_atom_status(
-                            metadata_writer, status_writer, fact, evidence
-                        )
-                        if normalized_writer is not None:
-                            normalized_writer.write(
-                                _normalized_fact(document, assertion, bundle) + "\n"
-                            )
                     version = str(evidence["ontology_version"])
                     for metadata_atom in _assertion_metadata(
                         document, index, fact, version
@@ -377,14 +276,6 @@ def emit_petta(
                             atom_writer.write(part.atom + "\n")
                             emitted_facts.add(part.atom)
                             fact_count += 1
-                            _write_atom_status(
-                                metadata_writer,
-                                status_writer,
-                                part.atom,
-                                part.evidence,
-                            )
-                            if normalized_writer is not None:
-                                normalized_writer.write(part.atom + "\n")
                         for metadata_atom in part.metadata:
                             if metadata_atom not in rule_metadata_seen:
                                 metadata_writer.write(metadata_atom + "\n")
@@ -404,6 +295,4 @@ def emit_petta(
         for output in created:
             output.unlink(missing_ok=True)
         raise
-    return EmissionResult(
-        count, fact_count, atoms, metadata, provenance, rule_count, status, normalized
-    )
+    return EmissionResult(count, fact_count, atoms, metadata, provenance, rule_count)

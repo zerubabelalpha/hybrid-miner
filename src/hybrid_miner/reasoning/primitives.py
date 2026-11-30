@@ -1,30 +1,21 @@
-"""Small deterministic S2 reasoning primitives.
-
-These operators intentionally do not guess. Each one has explicit input
-conditions, produces at most one consequence, validates its output against
-the ontology, and accounts for a bounded number of symbolic operations.
-"""
-
 from __future__ import annotations
 
 import re
 from collections.abc import Sequence
 from hashlib import sha256
+from urllib.parse import unquote
 
 from hybrid_miner.contracts.derivation_record import DerivationRecord
 from hybrid_miner.contracts.semantic_document import SemanticAssertion, SourceSpan
 from hybrid_miner.emission.symbols import atom_id, component, predicate_symbol
-from hybrid_miner.normalization import normalize_assertion
 from hybrid_miner.ontology import OntologyBundle
 
-OPERATOR_VERSION = "v2"
+OPERATOR_VERSION = "v3"
 _NUMBER = re.compile(r"(?:^|[-_:])(\d+)(?:$|[-_:])")
 
 
 def _version_for(predicate: str, bundle: OntologyBundle) -> str:
-    canonical = bundle.alias_map().get(predicate, predicate)
-    versions = {p.name: p.ontology_version for p in bundle.predicates}
-    return versions[canonical]
+    return bundle.predicate_version(predicate)
 
 
 def _atom_string(assertion: SemanticAssertion, bundle: OntologyBundle) -> str:
@@ -67,11 +58,10 @@ def _make_derivation(
         return None
     return DerivationRecord.create(
         premises=premises,
-        rule_or_computation=rule,  # type: ignore[arg-type]
+        rule=rule,  # type: ignore[arg-type]
         operator_version=OPERATOR_VERSION,
-        result_atom_id=atom_id(result_atom),
         result_atom=result_atom,
-        resource_cost={"ops": ops},
+        ops=ops,
     )
 
 
@@ -92,8 +82,7 @@ def _prop_id(predicate: str, arguments: tuple[str, ...]) -> str:
 def _canonical_key(
     assertion: SemanticAssertion, bundle: OntologyBundle
 ) -> tuple[str, tuple[str, ...]]:
-    normalized = normalize_assertion(assertion, bundle)
-    return normalized.predicate, assertion.arguments
+    return bundle.canonical_predicate(assertion.predicate), assertion.arguments
 
 
 def _span_start(assertion: SemanticAssertion) -> int:
@@ -101,11 +90,16 @@ def _span_start(assertion: SemanticAssertion) -> int:
 
 
 def _numeric_value(identifier: str) -> int | None:
-    """Read an explicitly encoded count, never alphabetic identifier order."""
+    """Read an explicitly encoded count from the local component of an identifier.
 
-    if identifier.isdecimal():
-        return int(identifier)
-    match = _NUMBER.search(identifier)
+    For emitted entity symbols (``ent:corpus:doc:count-40``) only the last
+    path segment is examined, so digits in the corpus or document id cannot
+    shadow the intended value.
+    """
+    local = identifier.rsplit(":", 1)[-1] if ":" in identifier else identifier
+    if local.isdecimal():
+        return int(local)
+    match = _NUMBER.search(local)
     return int(match.group(1)) if match else None
 
 
@@ -116,12 +110,12 @@ def alias_normalize(
 
     if ops_budget < 2:
         return None
-    normalized = normalize_assertion(assertion, bundle)
-    if normalized.predicate == assertion.predicate:
+    canonical = bundle.canonical_predicate(assertion.predicate)
+    if canonical == assertion.predicate:
         return None
-    result = normalized.canonical_assertion
+    result = assertion.model_copy(update={"predicate": canonical})
     result_atom = (
-        f"({predicate_symbol(normalized.predicate, normalized.ontology_version)} "
+        f"({predicate_symbol(canonical, bundle.predicate_version(canonical))} "
         f"{' '.join(result.arguments)})"
     )
     return _make_derivation(
@@ -160,7 +154,10 @@ def contradiction_check(
         ops += 1
         if ops > ops_budget:
             return None
-        positive = positives.get(negative.arguments[0])
+        # The negative's argument arrives as an emitted entity symbol
+        raw_arg = negative.arguments[0]
+        normalized_arg = unquote(raw_arg.rsplit(":", 1)[-1]) if raw_arg.startswith("ent:") else raw_arg
+        positive = positives.get(normalized_arg)
         if positive is None:
             continue
         result = negative.model_copy(update={"predicate": "Negated"})
@@ -239,7 +236,12 @@ def fsm_transition(
         # current state. Re-deriving it was the old self-justifying bug.
         if len(current.arguments) != 1 or current.argument_types != ("State",):
             continue
-        next_state = transition_table.get(current.arguments[0])
+        raw_arg = current.arguments[0]
+        # Transition table may be keyed by either the full emitted symbol
+        # (``ent:corpus:doc:review``) or just the local state name
+        # (``review``).  Try the full key first, then the local component.
+        local_arg = raw_arg.rsplit(":", 1)[-1] if raw_arg.startswith("ent:") else raw_arg
+        next_state = transition_table.get(raw_arg) or transition_table.get(local_arg)
         if next_state is None:
             continue
         result = _derived_assertion(
@@ -304,17 +306,21 @@ def cardinality_decrease(
 def program_desugar(
     ast_atoms: Sequence[SemanticAssertion], bundle: OntologyBundle, *, ops_budget: int
 ) -> DerivationRecord | None:
-    """Perform one declared, type-checked ``SugarX -> X`` rewrite."""
+    """Lower one explicit ``ForLoop`` AST node to a ``CoreWhileLoop`` node.
+    """
 
-    if ops_budget < 2:
+    if ops_budget < 3:
         return None
     for atom in ast_atoms:
-        if not atom.predicate.startswith("Sugar") or atom.predicate == "Sugar":
+        if atom.predicate != "ForLoop":
             continue
-        target = atom.predicate.removeprefix("Sugar")
+        target = "CoreWhileLoop"
+        signature = bundle.signatures().get(target)
+        if signature is None or len(signature) != len(atom.argument_types):
+            continue
+        if any(actual not in allowed for actual, allowed in zip(atom.argument_types, signature, strict=True)):
+            continue
         result = atom.model_copy(update={"predicate": target})
-        if not bundle.validate_assertion(result).ok:
-            continue
         result_atom = (
             f"({predicate_symbol(target, _version_for(target, bundle))} "
             f"{' '.join(atom.arguments)})"
@@ -325,5 +331,5 @@ def program_desugar(
             result_atom=result_atom,
             result_assertion=result,
             bundle=bundle,
-            ops=2,
+            ops=3,
         )

@@ -65,51 +65,30 @@ def _pattern_id(bundle: OntologyBundle, pattern: str) -> str:
 def _compute_semantic_profile(
     verified_bindings: list[tuple[dict[str, object], dict[str, str]]],
     *,
-    atom_status_index: dict[str, str] | None,
-    derivations_index: dict[str, DerivationRecord] | None,
-) -> tuple[str, dict[str, object], tuple[str, ...]]:
-    """Compute semantic_level, atom_status_profile, and derivation_ids.
+    derivations_index: dict[str, DerivationRecord],
+) -> tuple[str, tuple[str, ...]]:
+    """Compute the S2 level and the derivations used by verified bindings."""
 
-    Returns ``("extracted", {}, ())`` when no S2 indexes are supplied (S1 path).
-    """
-
-    if atom_status_index is None and derivations_index is None:
-        return "extracted", {}, ()
     extracted = 0
     derived = 0
-    invented = 0
     derivation_ids: set[str] = set()
     for recovered, _values in verified_bindings:
         facts = recovered.get("facts")
         if not isinstance(facts, tuple):
             continue
         for atom in facts:
-            if derivations_index and atom in derivations_index:
+            if atom in derivations_index:
                 derived += 1
                 derivation_ids.add(derivations_index[atom].derivation_id)
-            elif atom_status_index and atom in atom_status_index:
-                status = atom_status_index[atom]
-                if status == "invented":
-                    invented += 1
-                else:
-                    extracted += 1
             else:
                 extracted += 1
-    if invented > 0:
-        level = "invented"
-    elif derived > 0 and extracted > 0:
+    if derived > 0 and extracted > 0:
         level = "mixed"
     elif derived > 0:
         level = "derived"
     else:
         level = "extracted"
-    profile: dict[str, object] = {
-        "extracted": extracted,
-        "derived": derived,
-        "invented": invented,
-        "invented_validated": False,
-    }
-    return level, profile, tuple(sorted(derivation_ids))
+    return level, tuple(sorted(derivation_ids))
 
 
 def _canonical_term(
@@ -136,8 +115,7 @@ def _record(
     documents: dict[tuple[str, str], SemanticDocument],
     evidence: dict[str, tuple[EvidenceEntry, ...]],
     graph_sha256: str,
-    semantic_mode: Literal["S1", "S2", "S3"] = "S1",
-    atom_status_index: dict[str, str] | None = None,
+    semantic_mode: Literal["S1", "S2"] = "S1",
     derivations_index: dict[str, DerivationRecord] | None = None,
 ) -> PatternRecord:
     pattern = row.get("pattern")
@@ -367,15 +345,16 @@ def _record(
         variable: next(iter(allowed)) if len(allowed) == 1 else tuple(sorted(allowed))
         for variable, allowed in permitted_types.items()
     }
-    use_s2 = semantic_mode in ("S2", "S3")
+    use_s2 = semantic_mode == "S2"
     if use_s2:
-        sem_level, sem_profile, deriv_ids = _compute_semantic_profile(
+        if derivations_index is None:
+            raise ValueError("S2 pattern records require derivations")
+        sem_level, deriv_ids = _compute_semantic_profile(
             verified_bindings,
-            atom_status_index=atom_status_index,
             derivations_index=derivations_index,
         )
     else:
-        sem_level, sem_profile, deriv_ids = "extracted", {}, ()
+        sem_level, deriv_ids = "extracted", ()
     record = PatternRecord(
         contract_version="pattern-record-v2" if use_s2 else "pattern-record-v1",
         id=_pattern_id(bundle, pattern),
@@ -456,7 +435,6 @@ def _record(
         causal_statistics=None,
         runtime_cost=None,
         status="candidate",
-        atom_status_profile=sem_profile,
         derivation_ids=deriv_ids,
     )
     if use_s2:
@@ -474,9 +452,8 @@ def build_pattern_records(
     output_path: Path,
     rejected_path: Path,
     admission_path: Path | None = None,
-    semantic_mode: Literal["S1", "S2", "S3"] = "S1",
+    semantic_mode: Literal["S1", "S2"] = "S1",
     derivations_path: Path | None = None,
-    atom_status_path: Path | None = None,
 ) -> tuple[int, int]:
     """Materialize candidates; quarantine representationally invalid matches."""
 
@@ -512,15 +489,10 @@ def build_pattern_records(
         semantic_mode=semantic_mode,
     )
     graph_sha256 = hashlib.sha256(atoms_path.read_bytes()).hexdigest()
-    # Load S2 sidecar indexes when provided
-    atom_status_index: dict[str, str] | None = None
-    if atom_status_path is not None and atom_status_path.is_file():
-        atom_status_index = {}
-        for line in _json_lines(atom_status_path):
-            entry = json.loads(line)
-            atom_status_index[entry["atom"]] = entry["status"]
     derivations_index: dict[str, DerivationRecord] | None = None
-    if derivations_path is not None and derivations_path.is_file():
+    if semantic_mode == "S2":
+        if derivations_path is None or not derivations_path.is_file():
+            raise ValueError("S2 pattern records require a derivations file")
         derivations_index = {}
         for line in _json_lines(derivations_path):
             deriv_record = DerivationRecord.from_canonical_json(line)
@@ -541,7 +513,6 @@ def build_pattern_records(
                     evidence=evidence,
                     graph_sha256=graph_sha256,
                     semantic_mode=semantic_mode,
-                    atom_status_index=atom_status_index,
                     derivations_index=derivations_index,
                 ).to_canonical_json()
             )
@@ -593,11 +564,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--admission", type=Path)
     parser.add_argument(
         "--semantic-mode",
-        choices=["S1", "S2", "S3"],
+        choices=["S1", "S2"],
         default="S1",
     )
     parser.add_argument("--derivations", type=Path)
-    parser.add_argument("--atom-status", type=Path)
     options = parser.parse_args(argv)
     try:
         accepted, rejected = build_pattern_records(
@@ -611,7 +581,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             admission_path=options.admission,
             semantic_mode=options.semantic_mode,
             derivations_path=options.derivations,
-            atom_status_path=options.atom_status,
         )
     except (OSError, ValueError, KeyError) as error:
         print(f"error: {error}", file=sys.stderr)
